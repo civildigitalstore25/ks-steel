@@ -16,8 +16,8 @@
     "dotenv": "^16.4.7",
     "express": "^5.1.0",
     "jsonwebtoken": "^9.0.3",
-    "mongodb": "^6.20.0",
-    "multer": "^2.4.0"
+    "multer": "^2.4.0",
+    "mysql2": "^3.27.0"
   },
   "devDependencies": {
     "@types/bcryptjs": "^2.4.6",
