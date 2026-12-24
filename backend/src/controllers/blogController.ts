@@ -1,9 +1,6 @@
 import type { Request, Response } from "express";
-import { ObjectId } from "mongodb";
-import { getDatabase } from "../db/mongo.js";
-import { BlogDocument, BlogStatus } from "../models/blog.js";
-
-const COLLECTION = "blogs";
+import { execute, select } from "../db/mysql.js";
+import { rowToBlog, type BlogDocument, type BlogRow, type BlogStatus } from "../models/blog.js";
 
 function slugify(value: string): string {
   return value
@@ -19,26 +16,31 @@ function clean(value: unknown, max = 20000): string {
   return String(value ?? "").trim().slice(0, max);
 }
 
-async function blogs() {
-  const collection = getDatabase().collection<BlogDocument>(COLLECTION);
-  await collection.createIndex({ slug: 1 }, { unique: true });
-  await collection.createIndex({ status: 1, publishedAt: -1 });
-  return collection;
+function parseId(value: unknown): number | null {
+  const id = Number(String(value ?? ""));
+  return Number.isInteger(id) && id > 0 ? id : null;
 }
 
-async function uniqueSlug(base: string, ignoreId?: ObjectId): Promise<string> {
-  const collection = await blogs();
+async function findBlog(where: string, params: unknown[]): Promise<BlogDocument | null> {
+  const rows = await select<BlogRow>(`SELECT * FROM blogs WHERE ${where} LIMIT 1`, params);
+  return rows[0] ? rowToBlog(rows[0]) : null;
+}
+
+async function uniqueSlug(base: string, ignoreId?: number): Promise<string> {
   const root = slugify(base) || "post";
   let candidate = root;
   let n = 2;
-  while (await collection.findOne({
-    slug: candidate,
-    ...(ignoreId ? { _id: { $ne: ignoreId } } : {})
-  })) {
+  for (;;) {
+    const rows = await select<{ id: number }>(
+      ignoreId
+        ? "SELECT id FROM blogs WHERE slug = ? AND id <> ? LIMIT 1"
+        : "SELECT id FROM blogs WHERE slug = ? LIMIT 1",
+      ignoreId ? [candidate, ignoreId] : [candidate]
+    );
+    if (!rows.length) return candidate;
     candidate = `${root}-${n}`;
     n += 1;
   }
-  return candidate;
 }
 
 function readPayload(body: Record<string, unknown>, slug: string, existing?: BlogDocument) {
@@ -67,6 +69,25 @@ function readPayload(body: Record<string, unknown>, slug: string, existing?: Blo
   };
 }
 
+type BlogPayload = ReturnType<typeof readPayload>;
+
+function payloadParams(post: BlogPayload): unknown[] {
+  return [
+    post.title,
+    post.slug,
+    post.excerpt,
+    post.content,
+    post.coverImage,
+    post.coverImageAlt,
+    post.metaTitle,
+    post.metaDescription,
+    post.status,
+    post.authorName,
+    post.publishedAt,
+    post.updatedAt
+  ];
+}
+
 function validate(post: { title: string; excerpt: string; content: string }): string | null {
   if (post.title.length < 8) return "Title should be at least 8 characters.";
   if (post.excerpt.length < 40) return "Excerpt should be at least 40 characters so search results have a useful description.";
@@ -77,12 +98,10 @@ function validate(post: { title: string; excerpt: string; content: string }): st
 
 export async function getPublicBlogs(_req: Request, res: Response): Promise<void> {
   try {
-    const collection = await blogs();
-    const posts = await collection
-      .find({ status: "published" })
-      .sort({ publishedAt: -1 })
-      .toArray();
-    res.json(posts);
+    const rows = await select<BlogRow>(
+      "SELECT * FROM blogs WHERE status = 'published' ORDER BY published_at DESC"
+    );
+    res.json(rows.map(rowToBlog));
   } catch (error) {
     console.error("Error fetching blogs:", error);
     res.status(500).json({ error: "Failed to fetch blog posts." });
@@ -92,7 +111,7 @@ export async function getPublicBlogs(_req: Request, res: Response): Promise<void
 export async function getPublicBlogBySlug(req: Request, res: Response): Promise<void> {
   try {
     const slug = clean(req.params.slug, 120);
-    const post = await (await blogs()).findOne({ slug, status: "published" });
+    const post = await findBlog("slug = ? AND status = 'published'", [slug]);
     if (!post) {
       res.status(404).json({ error: "Blog post not found." });
       return;
@@ -106,8 +125,8 @@ export async function getPublicBlogBySlug(req: Request, res: Response): Promise<
 
 export async function getAdminBlogs(_req: Request, res: Response): Promise<void> {
   try {
-    const posts = await (await blogs()).find({}).sort({ updatedAt: -1 }).toArray();
-    res.json(posts);
+    const rows = await select<BlogRow>("SELECT * FROM blogs ORDER BY updated_at DESC");
+    res.json(rows.map(rowToBlog));
   } catch (error) {
     console.error("Error fetching admin blogs:", error);
     res.status(500).json({ error: "Failed to fetch blog posts." });
@@ -116,12 +135,12 @@ export async function getAdminBlogs(_req: Request, res: Response): Promise<void>
 
 export async function getAdminBlogById(req: Request, res: Response): Promise<void> {
   try {
-    const id = String(req.params.id || "");
-    if (!ObjectId.isValid(id)) {
+    const id = parseId(req.params.id);
+    if (!id) {
       res.status(400).json({ error: "Invalid blog id." });
       return;
     }
-    const post = await (await blogs()).findOne({ _id: new ObjectId(id) });
+    const post = await findBlog("id = ?", [id]);
     if (!post) {
       res.status(404).json({ error: "Blog post not found." });
       return;
@@ -143,9 +162,14 @@ export async function createBlog(req: Request, res: Response): Promise<void> {
       res.status(400).json({ error });
       return;
     }
-    const doc: BlogDocument = { ...post, createdAt: new Date() };
-    const result = await (await blogs()).insertOne(doc);
-    res.status(201).json({ ...doc, _id: result.insertedId });
+    const createdAt = new Date();
+    const result = await execute(
+      `INSERT INTO blogs (title, slug, excerpt, content, cover_image, cover_image_alt, meta_title,
+         meta_description, status, author_name, published_at, updated_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [...payloadParams(post), createdAt]
+    );
+    res.status(201).json({ ...post, createdAt, _id: String(result.insertId) });
   } catch (error) {
     console.error("Error creating blog:", error);
     res.status(500).json({ error: "Failed to create blog post." });
@@ -154,28 +178,31 @@ export async function createBlog(req: Request, res: Response): Promise<void> {
 
 export async function updateBlog(req: Request, res: Response): Promise<void> {
   try {
-    const id = String(req.params.id || "");
-    if (!ObjectId.isValid(id)) {
+    const id = parseId(req.params.id);
+    if (!id) {
       res.status(400).json({ error: "Invalid blog id." });
       return;
     }
-    const objectId = new ObjectId(id);
-    const collection = await blogs();
-    const existing = await collection.findOne({ _id: objectId });
+    const existing = await findBlog("id = ?", [id]);
     if (!existing) {
       res.status(404).json({ error: "Blog post not found." });
       return;
     }
     const body = (req.body || {}) as Record<string, unknown>;
-    const slug = await uniqueSlug(clean(body.slug, 80) || clean(body.title, 160), objectId);
+    const slug = await uniqueSlug(clean(body.slug, 80) || clean(body.title, 160), id);
     const post = readPayload(body, slug, existing);
     const error = validate(post);
     if (error) {
       res.status(400).json({ error });
       return;
     }
-    await collection.updateOne({ _id: objectId }, { $set: post });
-    res.json({ ...existing, ...post, _id: objectId });
+    await execute(
+      `UPDATE blogs SET title = ?, slug = ?, excerpt = ?, content = ?, cover_image = ?, cover_image_alt = ?,
+         meta_title = ?, meta_description = ?, status = ?, author_name = ?, published_at = ?, updated_at = ?
+       WHERE id = ?`,
+      [...payloadParams(post), id]
+    );
+    res.json({ ...existing, ...post, _id: String(id) });
   } catch (error) {
     console.error("Error updating blog:", error);
     res.status(500).json({ error: "Failed to update blog post." });
@@ -184,13 +211,13 @@ export async function updateBlog(req: Request, res: Response): Promise<void> {
 
 export async function deleteBlog(req: Request, res: Response): Promise<void> {
   try {
-    const id = String(req.params.id || "");
-    if (!ObjectId.isValid(id)) {
+    const id = parseId(req.params.id);
+    if (!id) {
       res.status(400).json({ error: "Invalid blog id." });
       return;
     }
-    const result = await (await blogs()).deleteOne({ _id: new ObjectId(id) });
-    if (!result.deletedCount) {
+    const result = await execute("DELETE FROM blogs WHERE id = ?", [id]);
+    if (!result.affectedRows) {
       res.status(404).json({ error: "Blog post not found." });
       return;
     }
