@@ -1,8 +1,7 @@
 import bcrypt from "bcryptjs";
-import { getDatabase } from "./mongo.js";
+import { execute, select } from "./mysql.js";
 import { config } from "../config.js";
-import { User } from "../models/user.js";
-import { ProductDocument, categoryToSlug } from "../models/product.js";
+import { ProductDocument } from "../models/product.js";
 
 export const INITIAL_PRODUCTS: Omit<ProductDocument, "_id">[] = [
   // 1. Steel - Amman Try Steel
@@ -824,56 +823,48 @@ export const INITIAL_PRODUCTS: Omit<ProductDocument, "_id">[] = [
 ];
 
 export async function seedDatabase(): Promise<void> {
-  const db = getDatabase();
-
-  // 1. Idempotent Superadmin Seeding
-  const usersCollection = db.collection<User>("users");
-  await usersCollection.createIndex({ email: 1 }, { unique: true });
-
-  const existingAdmin = await usersCollection.findOne({
-    email: config.superadminEmail.toLowerCase()
-  });
-
-  if (!existingAdmin) {
+  // 1. Idempotent superadmin seeding
+  const email = config.superadminEmail.trim().toLowerCase();
+  const existingAdmin = await select<{ id: number }>("SELECT id FROM users WHERE email = ? LIMIT 1", [email]);
+  if (!existingAdmin.length && config.superadminPassword) {
     const passwordHash = await bcrypt.hash(config.superadminPassword, 10);
-    await usersCollection.insertOne({
-      email: config.superadminEmail.toLowerCase(),
-      passwordHash,
-      role: "superadmin",
-      createdAt: new Date(),
-      updatedAt: new Date()
-    });
-    console.log(`[Seed] Superadmin account initialized (${config.superadminEmail})`);
+    await execute("INSERT INTO users (email, password_hash, role) VALUES (?, ?, 'superadmin')", [email, passwordHash]);
+    console.log(`[Seed] Superadmin account initialized (${email})`);
   }
 
-  // 2. Product Catalogue Seeding & Migration to 13 Categories
-  const productsCollection = db.collection<ProductDocument>("products");
-  await productsCollection.createIndex({ slug: 1 }, { unique: true });
-  await productsCollection.createIndex({ id: 1 }, { unique: true });
+  // 2. Product catalogue: only when the table is empty (a fresh database)
+  const [{ total } = { total: 0 }] = await select<{ total: number }>("SELECT COUNT(*) AS total FROM products");
+  if (Number(total) > 0) return;
 
-  // Check if legacy products exist (e.g., category "Plumbing Pipes and Fittings" or "Borewell Pipes")
-  const hasLegacyProducts = await productsCollection.findOne({
-    category: { $in: ["Plumbing Pipes and Fittings", "Borewell Pipes", "Water Tanks", "Bathroom and Plumbing Taps"] }
-  });
-
-  const count = await productsCollection.countDocuments();
-
-  if (count === 0 || hasLegacyProducts) {
-    if (hasLegacyProducts) {
-      console.log("[Seed] Migrating from legacy categories to official 13-category catalogue...");
-      await productsCollection.deleteMany({
-        category: { $in: ["Plumbing Pipes and Fittings", "Borewell Pipes", "Water Tanks", "Bathroom and Plumbing Taps", "Steel and Reinforcement Materials", "Other Building Materials"] }
-      });
-    }
-
-    // Insert or upsert authentic products
-    for (const prod of INITIAL_PRODUCTS) {
-      await productsCollection.updateOne(
-        { slug: prod.slug },
-        { $set: prod },
-        { upsert: true }
-      );
-    }
-    console.log(`[Seed] Authentic 13-category catalogue initialized with ${INITIAL_PRODUCTS.length} products.`);
+  const now = new Date();
+  for (const prod of INITIAL_PRODUCTS) {
+    await execute(
+      `INSERT IGNORE INTO products (id, slug, name, brand, brand_logo, category, category_id, short_description,
+         description, image, image_alt, gallery, specifications, is_active, is_popular, is_placeholder,
+         verification_note, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        prod.id,
+        prod.slug,
+        prod.name,
+        prod.brand ?? null,
+        prod.brandLogo ?? null,
+        prod.category,
+        prod.categoryId,
+        prod.shortDescription,
+        prod.description,
+        prod.image,
+        prod.imageAlt ?? null,
+        JSON.stringify(prod.gallery ?? []),
+        JSON.stringify(prod.specifications ?? {}),
+        prod.isActive ? 1 : 0,
+        prod.isPopular ? 1 : 0,
+        prod.isPlaceholder ? 1 : 0,
+        prod.verificationNote ?? null,
+        now,
+        now
+      ]
+    );
   }
+  console.log(`[Seed] Product catalogue initialized with ${INITIAL_PRODUCTS.length} products.`);
 }
