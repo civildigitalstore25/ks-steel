@@ -1,52 +1,63 @@
 import type { Request, Response } from "express";
-import { getDatabase } from "../db/mongo.js";
-import { ProductDocument, slugify, categoryToSlug } from "../models/product.js";
-import { ObjectId, type Filter } from "mongodb";
+import { execute, likeEscape, select } from "../db/mysql.js";
+import { rowToProduct, slugify, categoryToSlug, type ProductDocument, type ProductRow } from "../models/product.js";
+
+/** Matches a product by its string id, its slug, or its numeric row id (`_id`). */
+function idOrSlugWhere(value: string): { sql: string; params: unknown[] } {
+  const pk = Number(value);
+  if (Number.isInteger(pk) && pk > 0 && String(pk) === value) {
+    return { sql: "(id = ? OR slug = ? OR pk = ?)", params: [value, value, pk] };
+  }
+  return { sql: "(id = ? OR slug = ?)", params: [value, value] };
+}
+
+async function findProduct(idOrSlug: string): Promise<ProductDocument | null> {
+  const where = idOrSlugWhere(idOrSlug);
+  const rows = await select<ProductRow>(`SELECT * FROM products WHERE ${where.sql} LIMIT 1`, where.params);
+  return rows[0] ? rowToProduct(rows[0]) : null;
+}
+
+/** Case-insensitive "contains" across several columns (utf8mb4_unicode_ci is case-insensitive). */
+function searchClause(columns: string[], search: string): { sql: string; params: unknown[] } {
+  const pattern = `%${likeEscape(search)}%`;
+  return {
+    sql: `(${columns.map((column) => `${column} LIKE ?`).join(" OR ")})`,
+    params: columns.map(() => pattern)
+  };
+}
 
 // --- PUBLIC ENDPOINTS ---
 
 export async function getPublicProducts(req: Request, res: Response): Promise<void> {
   try {
-    const db = getDatabase();
     const search = req.query.search ? String(req.query.search).trim() : "";
     const category = req.query.category ? String(req.query.category).trim() : "";
     const brand = req.query.brand ? String(req.query.brand).trim() : "";
 
-    const query: Filter<ProductDocument> = { isActive: true };
+    const where: string[] = ["is_active = 1"];
+    const params: unknown[] = [];
 
     if (category && category !== "all") {
-      query.$or = [
-        { category: category },
-        { categoryId: category }
-      ];
+      where.push("(category = ? OR category_id = ?)");
+      params.push(category, category);
     }
 
     if (brand && brand !== "all") {
-      query.brand = { $regex: new RegExp(`^${brand}$`, "i") } as unknown as string;
+      where.push("brand = ?");
+      params.push(brand);
     }
 
     if (search !== "") {
-      const searchRegex = new RegExp(search, "i");
-      query.$and = [
-        {
-          $or: [
-            { name: searchRegex as unknown as string },
-            { brand: searchRegex as unknown as string },
-            { category: searchRegex as unknown as string },
-            { shortDescription: searchRegex as unknown as string },
-            { description: searchRegex as unknown as string }
-          ]
-        }
-      ];
+      const clause = searchClause(["name", "brand", "category", "short_description", "description"], search);
+      where.push(clause.sql);
+      params.push(...clause.params);
     }
 
-    const products = await db
-      .collection<ProductDocument>("products")
-      .find(query)
-      .sort({ createdAt: -1 })
-      .toArray();
-
-    res.json(products);
+    const rows = await select<ProductRow>(
+      `SELECT * FROM products WHERE ${where.join(" AND ")} ORDER BY created_at DESC`,
+      params
+    );
+    res.json(rows.map(rowToProduct));
   } catch (error) {
     console.error("Error fetching public products:", error);
     res.status(500).json({ error: "Failed to fetch products" });
@@ -55,27 +66,11 @@ export async function getPublicProducts(req: Request, res: Response): Promise<vo
 
 export async function getPublicProductByIdOrSlug(req: Request, res: Response): Promise<void> {
   try {
-    const idOrSlug = String(req.params.idOrSlug || "");
-    const db = getDatabase();
-
-    const orConditions: Filter<ProductDocument>[] = [
-      { id: idOrSlug },
-      { slug: idOrSlug }
-    ];
-
-    if (ObjectId.isValid(idOrSlug)) {
-      orConditions.push({ _id: new ObjectId(idOrSlug) });
-    }
-
-    const product = await db.collection<ProductDocument>("products").findOne({
-      $or: orConditions
-    });
-
+    const product = await findProduct(String(req.params.idOrSlug || ""));
     if (!product) {
       res.status(404).json({ error: "Product not found" });
       return;
     }
-
     res.json(product);
   } catch (error) {
     console.error("Error fetching product details:", error);
@@ -85,18 +80,14 @@ export async function getPublicProductByIdOrSlug(req: Request, res: Response): P
 
 export async function getCategories(_req: Request, res: Response): Promise<void> {
   try {
-    const db = getDatabase();
-    const products = await db
-      .collection<ProductDocument>("products")
-      .find({ isActive: true })
-      .toArray();
-
+    const rows = await select<{ category: string | null; total: number }>(
+      "SELECT category, COUNT(*) AS total FROM products WHERE is_active = 1 GROUP BY category"
+    );
     const categoryMap: Record<string, number> = {};
-    products.forEach((p) => {
-      const cat = p.category || "Other Building Materials";
-      categoryMap[cat] = (categoryMap[cat] || 0) + 1;
+    rows.forEach((row) => {
+      const cat = row.category || "Other Building Materials";
+      categoryMap[cat] = (categoryMap[cat] || 0) + Number(row.total);
     });
-
     res.json(categoryMap);
   } catch (error) {
     console.error("Error fetching categories:", error);
@@ -108,35 +99,27 @@ export async function getCategories(_req: Request, res: Response): Promise<void>
 
 export async function getAdminProducts(req: Request, res: Response): Promise<void> {
   try {
-    const db = getDatabase();
     const search = req.query.search ? String(req.query.search).trim() : "";
     const category = req.query.category ? String(req.query.category).trim() : "";
 
-    const query: Filter<ProductDocument> = {};
+    const where: string[] = [];
+    const params: unknown[] = [];
 
-    if (category && category !== "all") {
-      query.$or = [
-        { category: category },
-        { categoryId: category }
-      ];
-    }
-
+    // As before: a search term takes precedence over the category filter.
     if (search !== "") {
-      const searchRegex = new RegExp(search, "i");
-      query.$or = [
-        { name: searchRegex as unknown as string },
-        { brand: searchRegex as unknown as string },
-        { category: searchRegex as unknown as string }
-      ];
+      const clause = searchClause(["name", "brand", "category"], search);
+      where.push(clause.sql);
+      params.push(...clause.params);
+    } else if (category && category !== "all") {
+      where.push("(category = ? OR category_id = ?)");
+      params.push(category, category);
     }
 
-    const products = await db
-      .collection<ProductDocument>("products")
-      .find(query)
-      .sort({ createdAt: -1 })
-      .toArray();
-
-    res.json(products);
+    const rows = await select<ProductRow>(
+      `SELECT * FROM products ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at DESC`,
+      params
+    );
+    res.json(rows.map(rowToProduct));
   } catch (error) {
     console.error("Error fetching admin products:", error);
     res.status(500).json({ error: "Failed to fetch admin products" });
@@ -145,27 +128,11 @@ export async function getAdminProducts(req: Request, res: Response): Promise<voi
 
 export async function getAdminProductById(req: Request, res: Response): Promise<void> {
   try {
-    const idParam = String(req.params.id || "");
-    const db = getDatabase();
-
-    const orConditions: Filter<ProductDocument>[] = [
-      { id: idParam },
-      { slug: idParam }
-    ];
-
-    if (ObjectId.isValid(idParam)) {
-      orConditions.push({ _id: new ObjectId(idParam) });
-    }
-
-    const product = await db.collection<ProductDocument>("products").findOne({
-      $or: orConditions
-    });
-
+    const product = await findProduct(String(req.params.id || ""));
     if (!product) {
       res.status(404).json({ error: "Product not found" });
       return;
     }
-
     res.json(product);
   } catch (error) {
     console.error("Error fetching admin product:", error);
@@ -202,16 +169,14 @@ export async function createProduct(req: Request, res: Response): Promise<void> 
       return;
     }
 
-    const db = getDatabase();
-    const collection = db.collection<ProductDocument>("products");
-
     let slug = slugify(String(name));
     // Ensure slug uniqueness
-    const existingSlug = await collection.findOne({ slug });
-    if (existingSlug) {
+    const clash = await select<{ pk: number }>("SELECT pk FROM products WHERE slug = ? OR id = ? LIMIT 1", [slug, slug]);
+    if (clash.length) {
       slug = `${slug}-${Date.now()}`;
     }
 
+    const now = new Date();
     const newProduct: Omit<ProductDocument, "_id"> = {
       id: slug,
       slug,
@@ -230,14 +195,40 @@ export async function createProduct(req: Request, res: Response): Promise<void> 
       isPopular: Boolean(isPopular),
       isPlaceholder: Boolean(isPlaceholder),
       verificationNote: verificationNote ? String(verificationNote).trim() : undefined,
-      createdAt: new Date(),
-      updatedAt: new Date()
+      createdAt: now,
+      updatedAt: now
     };
 
-    const result = await collection.insertOne(newProduct as ProductDocument);
+    const result = await execute(
+      `INSERT INTO products (id, slug, name, brand, brand_logo, category, category_id, short_description,
+         description, image, image_alt, gallery, specifications, is_active, is_popular, is_placeholder,
+         verification_note, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        newProduct.id,
+        newProduct.slug,
+        newProduct.name,
+        newProduct.brand ?? null,
+        newProduct.brandLogo ?? null,
+        newProduct.category,
+        newProduct.categoryId,
+        newProduct.shortDescription,
+        newProduct.description,
+        newProduct.image,
+        newProduct.imageAlt ?? null,
+        JSON.stringify(newProduct.gallery ?? []),
+        JSON.stringify(newProduct.specifications ?? {}),
+        newProduct.isActive ? 1 : 0,
+        newProduct.isPopular ? 1 : 0,
+        newProduct.isPlaceholder ? 1 : 0,
+        newProduct.verificationNote ?? null,
+        now,
+        now
+      ]
+    );
     res.status(201).json({
       message: "Product created successfully",
-      product: { ...newProduct, _id: result.insertedId }
+      product: { ...newProduct, _id: String(result.insertId) }
     });
   } catch (error) {
     console.error("Create Product Error:", error);
@@ -247,20 +238,7 @@ export async function createProduct(req: Request, res: Response): Promise<void> 
 
 export async function updateProduct(req: Request, res: Response): Promise<void> {
   try {
-    const idParam = String(req.params.id || "");
-    const db = getDatabase();
-    const collection = db.collection<ProductDocument>("products");
-
-    const orConditions: Filter<ProductDocument>[] = [
-      { id: idParam },
-      { slug: idParam }
-    ];
-
-    if (ObjectId.isValid(idParam)) {
-      orConditions.push({ _id: new ObjectId(idParam) });
-    }
-
-    const existing = await collection.findOne({ $or: orConditions });
+    const existing = await findProduct(String(req.params.id || ""));
     if (!existing) {
       res.status(404).json({ error: "Product not found" });
       return;
@@ -283,58 +261,36 @@ export async function updateProduct(req: Request, res: Response): Promise<void> 
       verificationNote
     } = req.body || {};
 
-    const updates: Partial<ProductDocument> = {
-      updatedAt: new Date()
+    const sets: string[] = ["updated_at = ?"];
+    const params: unknown[] = [new Date()];
+    const set = (column: string, value: unknown) => {
+      sets.push(`${column} = ?`);
+      params.push(value);
     };
 
-    if (name && String(name).trim()) {
-      updates.name = String(name).trim();
-    }
-    if (brand !== undefined) {
-      updates.brand = String(brand).trim();
-    }
-    if (brandLogo !== undefined) {
-      updates.brandLogo = String(brandLogo).trim();
-    }
+    if (name && String(name).trim()) set("name", String(name).trim());
+    if (brand !== undefined) set("brand", String(brand).trim());
+    if (brandLogo !== undefined) set("brand_logo", String(brandLogo).trim());
     if (category && String(category).trim()) {
-      updates.category = String(category).trim();
-      updates.categoryId = categoryToSlug(String(category).trim());
+      set("category", String(category).trim());
+      set("category_id", categoryToSlug(String(category).trim()));
     }
-    if (shortDescription !== undefined) {
-      updates.shortDescription = String(shortDescription).trim();
-    }
-    if (description !== undefined) {
-      updates.description = String(description).trim();
-    }
-    if (image !== undefined) {
-      updates.image = String(image).trim();
-    }
-    if (imageAlt !== undefined) {
-      updates.imageAlt = String(imageAlt).trim();
-    }
-    if (Array.isArray(gallery)) {
-      updates.gallery = gallery;
-    }
-    if (typeof specifications === "object" && specifications !== null) {
-      updates.specifications = specifications;
-    }
-    if (typeof isActive === "boolean") {
-      updates.isActive = isActive;
-    }
-    if (typeof isPopular === "boolean") {
-      updates.isPopular = isPopular;
-    }
-    if (typeof isPlaceholder === "boolean") {
-      updates.isPlaceholder = isPlaceholder;
-    }
-    if (verificationNote !== undefined) {
-      updates.verificationNote = String(verificationNote).trim();
-    }
+    if (shortDescription !== undefined) set("short_description", String(shortDescription).trim());
+    if (description !== undefined) set("description", String(description).trim());
+    if (image !== undefined) set("image", String(image).trim());
+    if (imageAlt !== undefined) set("image_alt", String(imageAlt).trim());
+    if (Array.isArray(gallery)) set("gallery", JSON.stringify(gallery));
+    if (typeof specifications === "object" && specifications !== null) set("specifications", JSON.stringify(specifications));
+    if (typeof isActive === "boolean") set("is_active", isActive ? 1 : 0);
+    if (typeof isPopular === "boolean") set("is_popular", isPopular ? 1 : 0);
+    if (typeof isPlaceholder === "boolean") set("is_placeholder", isPlaceholder ? 1 : 0);
+    if (verificationNote !== undefined) set("verification_note", String(verificationNote).trim());
 
-    await collection.updateOne({ _id: existing._id }, { $set: updates });
+    const pk = Number(existing._id);
+    await execute(`UPDATE products SET ${sets.join(", ")} WHERE pk = ?`, [...params, pk]);
 
-    const updatedProduct = await collection.findOne({ _id: existing._id });
-    res.json({ message: "Product updated successfully", product: updatedProduct });
+    const rows = await select<ProductRow>("SELECT * FROM products WHERE pk = ? LIMIT 1", [pk]);
+    res.json({ message: "Product updated successfully", product: rows[0] ? rowToProduct(rows[0]) : null });
   } catch (error) {
     console.error("Update Product Error:", error);
     res.status(500).json({ error: "Failed to update product" });
@@ -343,22 +299,10 @@ export async function updateProduct(req: Request, res: Response): Promise<void> 
 
 export async function deleteProduct(req: Request, res: Response): Promise<void> {
   try {
-    const idParam = String(req.params.id || "");
-    const db = getDatabase();
-    const collection = db.collection<ProductDocument>("products");
+    const where = idOrSlugWhere(String(req.params.id || ""));
+    const result = await execute(`DELETE FROM products WHERE ${where.sql} LIMIT 1`, where.params);
 
-    const orConditions: Filter<ProductDocument>[] = [
-      { id: idParam },
-      { slug: idParam }
-    ];
-
-    if (ObjectId.isValid(idParam)) {
-      orConditions.push({ _id: new ObjectId(idParam) });
-    }
-
-    const result = await collection.deleteOne({ $or: orConditions });
-
-    if (result.deletedCount === 0) {
+    if (result.affectedRows === 0) {
       res.status(404).json({ error: "Product not found" });
       return;
     }

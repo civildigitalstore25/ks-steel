@@ -1,9 +1,8 @@
 import type { Request, Response, NextFunction } from "express";
 import jwt from "jsonwebtoken";
 import { config } from "../config.js";
-import { getDatabase } from "../db/mongo.js";
-import { User, UserDTO } from "../models/user.js";
-import { ObjectId } from "mongodb";
+import { select } from "../db/mysql.js";
+import { rowToUser, type UserDTO, type UserRow } from "../models/user.js";
 
 export interface AuthenticatedRequest extends Request {
   user?: UserDTO;
@@ -41,10 +40,11 @@ export async function requireSuperAdmin(
       return;
     }
 
-    const db = getDatabase();
-    const user = await db.collection<User>("users").findOne({
-      _id: new ObjectId(decoded.userId)
-    });
+    const userId = Number(decoded.userId);
+    const rows = Number.isInteger(userId) && userId > 0
+      ? await select<UserRow>("SELECT * FROM users WHERE id = ? LIMIT 1", [userId])
+      : [];
+    const user = rows[0] ? rowToUser(rows[0]) : null;
 
     if (!user || user.role !== "superadmin") {
       res.status(401).json({ error: "User account no longer exists or lacks superadmin role." });
@@ -52,7 +52,7 @@ export async function requireSuperAdmin(
     }
 
     req.user = {
-      id: user._id?.toString() || "",
+      id: String(user.id),
       email: user.email,
       role: user.role
     };

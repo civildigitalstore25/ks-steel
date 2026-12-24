@@ -2,8 +2,8 @@ import type { Response } from "express";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { config } from "../config.js";
-import { getDatabase } from "../db/mongo.js";
-import { User } from "../models/user.js";
+import { select } from "../db/mysql.js";
+import { rowToUser, type UserRow } from "../models/user.js";
 import type { AuthenticatedRequest } from "../middleware/auth.js";
 
 export async function login(req: AuthenticatedRequest, res: Response): Promise<void> {
@@ -15,10 +15,10 @@ export async function login(req: AuthenticatedRequest, res: Response): Promise<v
       return;
     }
 
-    const db = getDatabase();
-    const user = await db.collection<User>("users").findOne({
-      email: String(email).trim().toLowerCase()
-    });
+    const rows = await select<UserRow>("SELECT * FROM users WHERE email = ? LIMIT 1", [
+      String(email).trim().toLowerCase()
+    ]);
+    const user = rows[0] ? rowToUser(rows[0]) : null;
 
     if (!user) {
       res.status(401).json({ error: "Invalid email or password." });
@@ -38,7 +38,7 @@ export async function login(req: AuthenticatedRequest, res: Response): Promise<v
 
     // Sign JWT Token
     const token = jwt.sign(
-      { userId: user._id?.toString(), role: user.role, email: user.email },
+      { userId: String(user.id), role: user.role, email: user.email },
       config.jwtSecret,
       { expiresIn: "7d" }
     );
@@ -55,7 +55,7 @@ export async function login(req: AuthenticatedRequest, res: Response): Promise<v
       message: "Login successful",
       token,
       user: {
-        id: user._id?.toString(),
+        id: String(user.id),
         email: user.email,
         role: user.role
       }
